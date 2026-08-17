@@ -2,7 +2,7 @@
 # netmon installer — clone, build an isolated venv, install a `netmon` launcher,
 # and (optionally) a hardened systemd recorder. Designed to be *read before run*:
 #
-#     curl -fsSLO https://raw.githubusercontent.com/greenseeing/netmon/main/install.sh
+#     curl -fsSLO https://github.com/greenseeing/netmon/releases/latest/download/install.sh
 #     less install.sh          # inspect it — never pipe a script you haven't read
 #     sudo bash install.sh     # add --enable-service and/or --setcap as desired
 #
@@ -38,34 +38,16 @@ set -euo pipefail
 PY_MIN=3.13
 
 # NETMON_REPO/NETMON_REF let a fork (or a pre-merge branch test) override the source and
-# branch/tag. By default the newest published release is installed, falling back to main
-# when none exists or the API is unreachable; `netmon update` later resolves the same fact
-# via `git ls-remote` and moves the checkout to it.
+# branch/tag. By default the newest published release is installed — resolution failure is
+# fatal rather than a silent fall-back to main HEAD; `netmon update` later resolves the
+# same fact via `git ls-remote` and moves the checkout to it.
 REPO_HTTPS="${NETMON_REPO:-https://github.com/greenseeing/netmon.git}"
-API="https://api.github.com/repos/greenseeing/netmon"
-
-# First string value of key $2 in the JSON $1. Fails when the key is absent.
-# Pure-builtin scrape so this curl-piped script needs nothing on PATH but a
-# shell, git, and curl.
-_scrape() {
-  key="\"$2\""         # quoted separately: a bare $2 would match as a glob
-  case "$1" in
-    *"$key"*) ;;
-    *) return 1 ;;
-  esac
-  v="${1#*"$key"}"     # drop up to the first occurrence of the key
-  v="${v#*:}"          # drop up to the colon
-  v="${v#*\"}"         # drop up to the opening quote of the value
-  v="${v%%\"*}"        # keep up to the closing quote
-  printf '%s' "$v"
-}
+RELEASES_URL="https://github.com/greenseeing/netmon/releases"
 
 # Strict allowlist before the ref is ever spliced into root-run git commands:
 # v?X.Y.Z, exactly three segments of digits. This rejects every shell
-# metacharacter, and it rejects a pre-release suffix — the tags API has no
-# notion of "prerelease", so an -rc tag is merely the newest tag and would
-# otherwise be served to every user as the latest version. Anything else falls
-# back to the no-ref main path rather than being re-parsed as shell.
+# metacharacter, and it rejects a pre-release suffix. Anything else aborts the
+# install rather than being re-parsed as shell.
 #
 # scripts/release.sh applies the same rule to the version it cuts, and
 # netmon.py's `_release_version` to the tags `netmon update` moves to; the
@@ -87,26 +69,16 @@ resolve_ref() {
   command -v curl >/dev/null 2>&1 || return 0
 
   # GitHub defines /releases/latest as the most recent non-prerelease,
-  # non-draft release, so it cannot hand back a draft or an rc. `tag_name`
-  # precedes the free-text `body` in the payload, so the first match is the
-  # real key and release notes cannot forge an earlier one.
-  if body="$(curl -fsSL "$API/releases/latest" 2>/dev/null)"; then
-    if ref="$(_scrape "$body" tag_name)" && _valid_ref "$ref"; then
-      printf '%s\n' "$ref"
-      return 0
-    fi
-  fi
-
-  # No release object published yet: fall back to the tags array. GitHub
-  # returns it newest-first in practice — and that ordering is observed, not a
-  # documented API guarantee. Correct only while every release tags a fresh
-  # HEAD, which is why this is the fallback.
-  if body="$(curl -fsSL "$API/tags" 2>/dev/null)"; then
-    if ref="$(_scrape "$body" name)" && _valid_ref "$ref"; then
-      printf '%s\n' "$ref"
-      return 0
-    fi
-  fi
+  # non-draft release; its redirect carries the tag. Unlike api.github.com
+  # (a shared 60/hr per-IP budget) and raw.githubusercontent.com, this
+  # endpoint is not rate-limited when unauthenticated.
+  tag_url="$(curl -fsS -o /dev/null -w '%{redirect_url}' "$RELEASES_URL/latest" 2>/dev/null)" || return 0
+  case "$tag_url" in
+    */releases/tag/*)
+      ref="${tag_url##*/releases/tag/}"
+      if _valid_ref "$ref"; then printf '%s\n' "$ref"; fi
+      ;;
+  esac
   return 0
 }
 
@@ -114,12 +86,18 @@ if [ -n "${NETMON_REF:-}" ]; then
   # An explicit ref always wins, valid or not — it is the fork/branch escape hatch.
   :
 elif [ -n "${NETMON_REPO:-}" ]; then
-  # A fork's releases are not upstream's; never resolve one against the other's API.
+  # A fork's releases are not upstream's; never resolve one against the other's.
   NETMON_REF=main
 else
   NETMON_REF="$(resolve_ref)"
+  # Fatal, not a fall-back: installing an unpinned main HEAD as root because
+  # GitHub was briefly unreachable is worse than failing loudly. A fork or a
+  # pre-release checkout pins explicitly: NETMON_REF=main.
+  [ -n "$NETMON_REF" ] || {
+    echo "netmon-install: could not resolve the latest release from $RELEASES_URL/latest — check the network, or pin a ref: NETMON_REF=vX.Y.Z (or NETMON_REF=main)" >&2
+    exit 1
+  }
 fi
-NETMON_REF="${NETMON_REF:-main}"
 NETMON_DIR="${NETMON_PREFIX:-/opt/netmon}"
 LAUNCHER="/usr/local/bin/netmon"
 SERVICE="/etc/systemd/system/netmon.service"

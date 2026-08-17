@@ -6,6 +6,26 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-08-18
+
+### Fixed
+
+- **The installer aborts when it cannot resolve the latest release instead of
+  silently installing an unpinned `main` HEAD as root.** A fork or pre-release
+  checkout still pins explicitly via `NETMON_REF`.
+
+### Changed
+
+- The installer resolves the latest version from the `/releases/latest`
+  redirect instead of the GitHub API, whose unauthenticated 60-per-hour budget
+  is shared by everything on the same IP and intermittently answers 429. The
+  tags-API fallback is gone with it. (`netmon update` was never exposed — it
+  resolves releases over git.)
+- The documented bootstrap fetches `install.sh` from the latest release's
+  assets instead of `raw.githubusercontent.com`, which GitHub rate-limits per
+  IP for unauthenticated fetches (HTTP 429); releases now ship `install.sh` as
+  an asset.
+
 ## [0.1.2] - 2026-07-29
 
 ### Changed
@@ -587,7 +607,8 @@ the wire:
   packet can no longer stop monitoring. DNS/LLMNR question parsing was
   additionally hardened to never mistake a resource record for a question.
 
-[Unreleased]: https://github.com/greenseeing/netmon/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/greenseeing/netmon/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/greenseeing/netmon/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/greenseeing/netmon/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/greenseeing/netmon/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/greenseeing/netmon/releases/tag/v0.1.0

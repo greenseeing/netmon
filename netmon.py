@@ -3995,8 +3995,8 @@ def _latest_release(
     # The newest release tag on the remote and its object id, or None when there is
     # none. ls-remote asks the remote directly, so a shallow checkout need not fetch
     # every tag to learn the answer. install.sh resolves the same fact from the
-    # releases API at install time; the shared vX.Y.Z allowlist is what keeps an
-    # -rc or hand-made tag from ever being "the latest release" on either path.
+    # /releases/latest redirect at install time; the shared vX.Y.Z allowlist is what
+    # keeps an -rc or hand-made tag from ever being "the latest release" on either path.
     ls = git_("ls-remote", "--tags", "--refs", "origin")
     if ls.returncode != 0:
         return None
