@@ -23,6 +23,7 @@ from textual.widgets.data_table import RowDoesNotExist
 from textual.widgets.selection_list import Selection
 
 from netmon import (
+    CAPTURE_INCOMPLETE_FRACTION,
     DIRECTION_VALUES,
     KIND_STYLE,
     KIND_VALUES,
@@ -40,6 +41,7 @@ from netmon import (
     configure_logging,
     consume,
     copy_to_clipboard,
+    drop_fraction,
     event_to_cells,
     event_to_detail,
     open_private_new,
@@ -448,8 +450,15 @@ class NetmonApp(App[None]):
         mode = self._mode()
         health = Text(
             f"packets {proc.coverage.packets}\nqueue   {st.queued}\n"
-            f"udrop   {st.userspace_dropped}\nkdrop   {kd}\n"
+            f"udrop   {st.userspace_dropped}\nkdrop   {kd}"
         )
+        # The drop share turns a bare kdrop count into a verdict: red once the capture is
+        # missing enough that findings under-report, so an operator sees it going bad live.
+        frac = drop_fraction(st)
+        if frac is not None:
+            hot = frac >= CAPTURE_INCOMPLETE_FRACTION
+            health.append(f" ({frac * 100:.0f}%)", style="bold white on red" if hot else "")
+        health.append("\n")
         health.append(_MODE_HINT[mode], style=_MODE_STYLE[mode])
         self._paint("#health", health)
         self._refresh_mode_indicator(mode)

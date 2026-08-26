@@ -121,7 +121,7 @@ A persisting run (`--log`, the recorder, or the legacy form) creates a fresh
 `<output>/run-YYYYMMDD-HHMMSS/`; a bare `netmon run` creates nothing. Stop with
 `Ctrl-C` (or `kill -TERM <pid>`) — the summary is only written on clean shutdown.
 
-Startup prints `capture_started` with the interface list and detected local IPs — check that list; direction (inbound/outbound) classification depends on it. A `stats` line is logged every 30 s with packets, event counts, queue depth, `userspace_dropped` (netmon's own queue overflowed) and `kernel_dropped` (the kernel's `tp_drops`: packets the socket buffer shed before netmon ever saw them). `kernel_dropped: "unavailable"` means the source can't report it (e.g. pcap replay).
+Startup prints `capture_started` with the interface list and detected local IPs — check that list; direction (inbound/outbound) classification depends on it. It also logs `capture_rcvbuf` with the requested and effective per-interface capture buffer: if `effective` is far below `requested`, `net.core.rmem_max` capped it (see `--rcvbuf` below). A `stats` line is logged every 30 s with packets, event counts, queue depth, `userspace_dropped` (netmon's own queue overflowed), `kernel_dropped` (the kernel's `tp_drops`: packets the socket buffer shed before netmon ever saw them) and `drop_fraction` (the shed share of `kernel_dropped + kernel_delivered`). `kernel_dropped: "unavailable"` means the source can't report it (e.g. pcap replay). On exit, if the shed share crossed 1% a `capture_incomplete` warning is logged and `netmon audit` prints a caveat above its verdict — the record under-reports and must not be read as complete. Two knobs cut the loss: `--rcvbuf BYTES` grows the kernel capture buffer (default 16 MiB; capped by `net.core.rmem_max` unless run as root) and `--queue N` the in-process queue depth.
 
 `--read file.pcap` replays a capture file through the same pipeline instead of sniffing live — no privileges needed; useful for testing and offline analysis.
 
@@ -158,7 +158,7 @@ If those appear, capture is healthy.
 | `tls.jsonl` | ClientHello with SNI (TCP TLS or QUIC) | `sni`, `dst`, `dport`, `transport` (`tcp`/`quic`), `alpn` (negotiated protocols), `ech` (`true` = `sni` is an ECH cover name) |
 | `http.jsonl` | plaintext HTTP request | `method`, `host`, `path`, `user_agent`, `tag` (e.g. `captive-portal`) |
 | `flows.jsonl` | new 5-tuple connection | `direction`, `scope` (`internet`/`lan`/`multicast`), `service`, `hostname`, `remote_ip`, `note` (on NTP / STARTTLS-mail flows) |
-| `summary.json` | run (written at exit) | top DNS/SNI names, top internet hosts, event counts, `capture` drop counters (`userspace_dropped`, `kernel_dropped`) |
+| `summary.json` | run (written at exit) | top DNS/SNI names, top internet hosts, event counts, `capture` drop counters (`userspace_dropped`, `kernel_dropped`, `kernel_delivered`, `drop_fraction`) |
 
 All events: ISO 8601 UTC `ts` with millisecond precision. `hostname` on flows is reverse-mapped from DNS answers observed **during this run** — flows to IPs resolved before the monitor started show no hostname.
 
@@ -320,8 +320,8 @@ find /var/log/netmon -maxdepth 1 -name 'run-*' -mtime +30 -exec rm -r {} +
 | Passwordless TUI stopped working after a distro Python upgrade | The pip path copies the interpreter into `/opt/netmon/.venv`, so a system upgrade leaves that copy — and its `--setcap` grant — stale. Re-run `sudo bash install.sh --setcap`. |
 | Starts, but zero packets in `stats` | Wrong `-i` name (check `ip link`); or a too-narrow `--bpf` expression. |
 | `--bpf` raises an error | `tcpdump` not installed — scapy needs it to compile the filter. |
-| `userspace_dropped` > 0 in stats | Consumer can't keep up (very busy link). Narrow with `--bpf` or `-i`, and use `-q`. |
-| `kernel_dropped` > 0 in stats | The kernel shed packets before netmon read them — the run under-reports by at least that many packets; treat the record as incomplete. Same remedies: `--bpf`, `-i`, `-q`. |
+| `userspace_dropped` > 0 in stats | Consumer can't keep up (very busy link). Raise `--queue`, narrow with `--bpf` or `-i`, and use `-q`. |
+| `kernel_dropped` > 0 in stats | The kernel shed packets before netmon read them — the run under-reports by at least that many packets; treat the record as incomplete (`netmon audit` flags it, and a `capture_incomplete` warning is logged once the shed share crosses 1%). Raise `--rcvbuf`; to let it exceed the system cap, raise `net.core.rmem_max` or run as root (`SO_RCVBUFFORCE` needs `CAP_NET_ADMIN`, which the `--setcap` install's `cap_net_raw` does not grant). Narrowing with `--bpf`/`-i`/`-q` also helps. |
 | Flows show `direction: "transit"` | Neither endpoint is a local IP — broadcast/multicast from other LAN devices, or you're capturing a mirrored/bridged port. Normal. |
 | `non_ip:<layer>` fates in the coverage summary | Frames that decoded to no IP header, named by their deepest decoded layer (`non_ip:Ether` = unknown ethertype, `non_ip:Raw` = an unmapped link type in a replayed pcap). Raw-IP links (`tun*`/`wg*`/`ppp*`) and cooked captures decode normally; IP-in-IP/6in4/4in6 flows report the inner endpoints, GRE/ESP stay on the outer flow. |
 | Flow has no `hostname` | The DNS lookup happened before this run started, or the app used DoH. Correlate `remote_ip` manually. |

@@ -7,6 +7,7 @@ import json
 import os
 import random
 import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -50,6 +51,7 @@ from scapy.layers.netbios import NBNSHeader, NBNSQueryRequest, NBNSRegistrationR
 from scapy.packet import Packet, Raw
 from scapy.utils import rdpcap, wrpcap
 
+import netmon
 from netmon import (
     CSV_COLUMNS,
     DIRECTION_VALUES,
@@ -3258,6 +3260,151 @@ class TestLiveCaptureKernelDrops:
         assert st.kernel_delivered == 8
 
 
+class _RecordingLog:
+    # Captures structlog-style calls without touching the global logging config.
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any, dict[str, Any]]] = []
+
+    def __getattr__(self, level: str):
+        def record(event: Any = None, **kw: Any) -> None:
+            self.calls.append((level, event, kw))
+
+        return record
+
+
+class _StatsCapture:
+    # A Capture whose stats() are fixed, for exercising completeness reporting.
+    def __init__(self, dropped: int | None, delivered: int | None) -> None:
+        self._st = CaptureStats(0, 0, dropped, delivered)
+
+    def stop(self) -> None: ...
+
+    def stats(self) -> CaptureStats:
+        return self._st
+
+    def packets(self) -> Any: ...
+
+
+class _RawSock:
+    # Stands in for the AF_PACKET socket behind scapy's SuperSocket.ins on the
+    # SO_RCVBUF path: records setsockopt calls, can fail SO_RCVBUFFORCE (no
+    # CAP_NET_ADMIN) or SO_RCVBUF itself, and reports an effective buffer size.
+    def __init__(
+        self, effective: int = 0, force_fails: bool = False, rcvbuf_fails: bool = False
+    ) -> None:
+        self.calls: list[tuple[int, int, int]] = []
+        self._effective = effective
+        self._force_fails = force_fails
+        self._rcvbuf_fails = rcvbuf_fails
+
+    def setsockopt(self, level: int, opt: int, val: int) -> None:
+        if opt == socket.SO_RCVBUF and self._rcvbuf_fails:
+            raise OSError("EPERM")
+        if opt == netmon.SO_RCVBUFFORCE and self._force_fails:
+            raise OSError("EPERM")
+        self.calls.append((level, opt, val))
+
+    def getsockopt(self, level: int, opt: int) -> int:
+        return self._effective
+
+
+class _SuperSock:
+    def __init__(self, raw: _RawSock) -> None:
+        self.ins = raw
+
+
+class TestCaptureCompleteness:
+    def test_drop_fraction_none_when_source_cannot_report(self) -> None:
+        assert netmon.drop_fraction(CaptureStats(0, 0, None, None)) is None
+
+    def test_drop_fraction_none_when_nothing_delivered(self) -> None:
+        assert netmon.drop_fraction(CaptureStats(0, 0, 0, 0)) is None
+
+    def test_drop_fraction_is_the_kernel_shed_share(self) -> None:
+        assert netmon.drop_fraction(CaptureStats(0, 0, 3, 1)) == 0.75
+
+    def test_finalize_records_drop_fraction_in_the_summary(self, tmp_path: Path) -> None:
+        proc = local_processor("192.168.1.50")
+        session = Session(tmp_path / "run", proc, NullWriter(), _StatsCapture(550, 450))
+        summary = netmon.finalize(session)
+        assert summary["capture"]["drop_fraction"] == 0.55
+
+    def test_finalize_warns_when_capture_was_incomplete(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rec = _RecordingLog()
+        monkeypatch.setattr(netmon, "log", rec)
+        proc = local_processor("192.168.1.50")
+        session = Session(tmp_path / "run", proc, NullWriter(), _StatsCapture(550, 450))
+        netmon.finalize(session)
+        assert any(
+            level == "warning" and event == "capture_incomplete"
+            for level, event, _ in rec.calls
+        )
+
+    def test_finalize_silent_when_drops_are_below_threshold(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rec = _RecordingLog()
+        monkeypatch.setattr(netmon, "log", rec)
+        proc = local_processor("192.168.1.50")
+        session = Session(tmp_path / "run", proc, NullWriter(), _StatsCapture(5, 9995))
+        summary = netmon.finalize(session)
+        assert summary["capture"]["drop_fraction"] == 0.0005
+        assert not any(event == "capture_incomplete" for _, event, _ in rec.calls)
+
+    def test_finalize_silent_on_replay_without_drop_accounting(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        rec = _RecordingLog()
+        monkeypatch.setattr(netmon, "log", rec)
+        proc = local_processor("192.168.1.50")
+        session = Session(tmp_path / "run", proc, NullWriter(), ReplayCapture(tmp_path / "x.pcap"))
+        summary = netmon.finalize(session)
+        assert summary["capture"]["drop_fraction"] is None
+        assert not any(event == "capture_incomplete" for _, event, _ in rec.calls)
+
+    def test_set_rcvbuf_sets_the_buffer_and_reports_effective(self) -> None:
+        raw = _RawSock(effective=8192)
+        effective = netmon._set_rcvbuf(_SuperSock(raw), 4096)
+        assert effective == 8192
+        assert (socket.SOL_SOCKET, socket.SO_RCVBUF, 4096) in raw.calls
+
+    def test_set_rcvbuf_attempts_force_and_survives_without_cap_net_admin(self) -> None:
+        raw = _RawSock(effective=8192, force_fails=True)
+        # SO_RCVBUFFORCE is denied without CAP_NET_ADMIN; the plain SO_RCVBUF still holds.
+        effective = netmon._set_rcvbuf(_SuperSock(raw), 4096)
+        assert effective == 8192
+        assert (socket.SOL_SOCKET, socket.SO_RCVBUF, 4096) in raw.calls
+
+    def test_set_rcvbuf_survives_a_socket_without_ins(self) -> None:
+        assert netmon._set_rcvbuf(object(), 4096) == 0
+
+    def test_set_rcvbuf_survives_a_denied_setsockopt(self) -> None:
+        raw = _RawSock(rcvbuf_fails=True)
+        assert netmon._set_rcvbuf(_SuperSock(raw), 4096) == 0
+
+    def test_rcvbuf_and_queue_flags_default_and_override(self) -> None:
+        defaults = _run_parser().parse_args([])
+        assert defaults.rcvbuf == netmon.DEFAULT_RCVBUF
+        assert defaults.queue == netmon.DEFAULT_QUEUE
+        given = _run_parser().parse_args(["--rcvbuf", "1234", "--queue", "7"])
+        assert (given.rcvbuf, given.queue) == (1234, 7)
+
+    def test_build_session_wires_rcvbuf_and_queue_into_the_capture(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(netmon, "get_working_ifaces", lambda: [type("I", (), {"name": "lo"})()])
+        monkeypatch.setattr(netmon, "local_addresses", lambda: set())
+        args = _run_parser().parse_args(
+            ["--rcvbuf", "4096", "--queue", "9", "-o", str(tmp_path / "logs")]
+        )
+        session = build_session(args)
+        assert isinstance(session.capture, LiveCapture)
+        assert session.capture._rcvbuf == 4096
+        assert session.capture._queue.maxsize == 9
+
+
 class FakeListenSocket:
     def __init__(self) -> None:
         self.closed = False
@@ -6412,6 +6559,110 @@ class TestNetmonAudit:
         )
         out = self._audit(capsys, str(run))
         assert "\x1b" not in out
+
+
+class TestAuditCaptureCompleteness:
+    # A leak auditor must never let a half-dropped capture read as a clean verdict:
+    # the recorded drop share rides into `netmon audit`'s human-facing output.
+    def _audit(self, capsys: pytest.CaptureFixture[str], *argv: str) -> str:
+        with pytest.raises(SystemExit) as exc:
+            main(["audit", *argv])
+        assert exc.value.code == 0
+        return capsys.readouterr().out
+
+    def _write_capture(self, run: Path, block: dict[str, Any]) -> None:
+        (run / "summary.json").write_text(json.dumps({"capture": block}), encoding="utf-8")
+
+    def test_caveat_precedes_the_tally_when_capture_was_incomplete(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        run = tmp_path / "run-drop"
+        write_query_fixture(run)
+        self._write_capture(
+            run, {"kernel_dropped": 238405, "kernel_delivered": 188403, "drop_fraction": 0.5586}
+        )
+        out = self._audit(capsys, str(run))
+        assert "capture incomplete" in out
+        assert "56%" in out
+        assert "238405/426808" in out
+        assert "cleartext-dns" in out  # the findings still print underneath
+        assert out.index("capture incomplete") < out.index("cleartext-dns")
+
+    def test_caveat_shows_even_when_there_are_no_findings(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # "no findings" over a 90%-dropped capture is the most dangerous false-clean of all.
+        run = tmp_path / "run-drop-quiet"
+        run.mkdir()
+        self._write_capture(
+            run, {"kernel_dropped": 900, "kernel_delivered": 100, "drop_fraction": 0.9}
+        )
+        out = self._audit(capsys, str(run))
+        assert "capture incomplete" in out
+        assert "90%" in out
+        assert "not that nothing leaked" in out
+
+    def test_no_caveat_when_drops_are_below_threshold(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        run = tmp_path / "run-clean"
+        write_query_fixture(run)
+        self._write_capture(
+            run, {"kernel_dropped": 1, "kernel_delivered": 9999, "drop_fraction": 0.0001}
+        )
+        out = self._audit(capsys, str(run))
+        assert "capture incomplete" not in out
+        assert "cleartext-dns" in out
+
+    def test_no_caveat_on_a_record_without_a_capture_block(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        run = tmp_path / "run-old"
+        write_query_fixture(run)
+        (run / "summary.json").write_text("{}", encoding="utf-8")
+        out = self._audit(capsys, str(run))
+        assert "capture incomplete" not in out
+
+    def test_survives_a_non_dict_capture_block(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # A read-only audit must never crash on a damaged record — that is the one command
+        # whose whole job is to still produce a verdict from a broken run.
+        run = tmp_path / "run-corrupt-cap"
+        run.mkdir()
+        (run / "summary.json").write_text(json.dumps({"capture": "corrupted"}), encoding="utf-8")
+        out = self._audit(capsys, str(run))
+        assert "capture incomplete" not in out
+
+    def test_survives_a_non_dict_summary(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        run = tmp_path / "run-corrupt-top"
+        run.mkdir()
+        (run / "summary.json").write_text(json.dumps([1, 2, 3]), encoding="utf-8")
+        out = self._audit(capsys, str(run))
+        assert "capture incomplete" not in out
+
+    def test_survives_a_non_finite_drop_fraction(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        # json.loads accepts the bare NaN/Infinity literals by default, and NaN defeats a
+        # plain `< threshold` guard (every NaN comparison is False) — so round(NaN) would
+        # crash unless the range check catches it.
+        run = tmp_path / "run-nan"
+        run.mkdir()
+        (run / "summary.json").write_text('{"capture": {"drop_fraction": NaN}}', encoding="utf-8")
+        out = self._audit(capsys, str(run))
+        assert "capture incomplete" not in out
+
+    def test_survives_an_out_of_range_drop_fraction(
+        self, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    ) -> None:
+        run = tmp_path / "run-oor"
+        run.mkdir()
+        self._write_capture(run, {"drop_fraction": 2.5})
+        out = self._audit(capsys, str(run))
+        assert "capture incomplete" not in out  # no nonsensical "250% dropped"
 
 
 class TestCsvCell:

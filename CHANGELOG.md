@@ -6,6 +6,21 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- **A dropped capture can no longer read as a clean audit.** netmon records the
+  kernel-drop share (`drop_fraction`) in `summary.json` and the live `stats`
+  line, logs a `capture_incomplete` warning once it crosses 1%, and `netmon
+  audit` prints a caveat above its verdict — so "no findings" over a half-dropped
+  run is never mistaken for "nothing leaked". The TUI health panel shows the rate
+  and reddens past the threshold.
+- **`--rcvbuf` and `--queue` tune the two capture loss points.** The AF_PACKET
+  capture sockets now request a 16 MiB receive buffer instead of the ~208 KiB
+  `net.core.rmem_default`, which drops hard on a busy link; `--rcvbuf` overrides
+  it and `--queue` the in-process queue depth. On a `--setcap` (`cap_net_raw`)
+  install the buffer is capped by `net.core.rmem_max`; running as root lifts it
+  past the cap via `SO_RCVBUFFORCE`.
+
 ## [0.1.3] - 2026-08-18
 
 ### Fixed

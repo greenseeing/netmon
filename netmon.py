@@ -3441,10 +3441,17 @@ class PcapSink:
                 self._writer.close()  # a buffered final flush can itself hit ENOSPC
 
 
-# Python's socket module exposes neither constant (verified against
-# /usr/include/linux/if_packet.h and man 7 packet).
+# Python's socket module exposes none of these (verified against
+# /usr/include/linux/if_packet.h, /usr/include/asm-generic/socket.h, man 7 packet).
 SOL_PACKET = 263
 PACKET_STATISTICS = 6
+SO_RCVBUFFORCE = 33  # raises the socket buffer past net.core.rmem_max; needs CAP_NET_ADMIN
+
+DEFAULT_RCVBUF = 16 * 1024 * 1024  # kernel capture buffer; rmem_default (~208 KiB) drops hard
+DEFAULT_QUEUE = 50_000  # in-process packet queue depth
+# Kernel-drop share above which a run under-reports enough to warn on and to caveat in
+# `netmon audit`. The exact count is always recorded regardless; this only gates the alarm.
+CAPTURE_INCOMPLETE_FRACTION = 0.01
 
 
 class CaptureStats(NamedTuple):
@@ -3452,6 +3459,37 @@ class CaptureStats(NamedTuple):
     userspace_dropped: int
     kernel_dropped: int | None  # None: this capture source cannot report kernel drops
     kernel_delivered: int | None = None  # tp_packets: the socket vs processor reconciliation
+
+
+def drop_fraction(st: CaptureStats) -> float | None:
+    # The share of packets the kernel shed before netmon read them. None when the source
+    # cannot report drops (replay) or nothing has been delivered yet — a leak auditor must
+    # tell "complete" from "unknowable", never fold either into a reassuring 0.
+    if st.kernel_dropped is None or st.kernel_delivered is None:
+        return None
+    total = st.kernel_dropped + st.kernel_delivered
+    if total == 0:
+        return None
+    return st.kernel_dropped / total
+
+
+def _set_rcvbuf(sock: Any, requested: int) -> int:
+    # Grow the capture socket's receive buffer so bursts don't overflow it and the kernel
+    # drop. Try SO_RCVBUF (capped at net.core.rmem_max) then SO_RCVBUFFORCE (exceeds the cap
+    # under CAP_NET_ADMIN, i.e. as root; silently declined on a cap_net_raw-only setcap
+    # install). Returns the effective buffer, or 0 for a socket that has no settable .ins
+    # (a libpcap SuperSocket) or refuses the option — same tolerant contract as stats().
+    try:
+        raw = sock.ins
+        raw.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, requested)
+    except (AttributeError, OSError):
+        return 0
+    with contextlib.suppress(AttributeError, OSError):
+        raw.setsockopt(socket.SOL_SOCKET, SO_RCVBUFFORCE, requested)
+    try:
+        return raw.getsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF)
+    except (AttributeError, OSError):
+        return 0
 
 
 class Capture(Protocol):
@@ -3466,9 +3504,16 @@ class LiveCapture:
     # report dropped=0 while missing events — a falsely clean audit. Sockets
     # are passed as {socket: iface} so sniffed_on still carries the interface
     # name (the loopback dedup depends on it).
-    def __init__(self, ifaces: list[str], bpf: str | None, queue_size: int = 50_000) -> None:
+    def __init__(
+        self,
+        ifaces: list[str],
+        bpf: str | None,
+        queue_size: int = DEFAULT_QUEUE,
+        rcvbuf: int = DEFAULT_RCVBUF,
+    ) -> None:
         self.ifaces = ifaces
         self.bpf = bpf
+        self._rcvbuf = rcvbuf
         self._queue: asyncio.Queue[Packet] = asyncio.Queue(maxsize=queue_size)
         self._stop = asyncio.Event()
         self._sockets: list[Any] = []
@@ -3515,8 +3560,15 @@ class LiveCapture:
 
         sniffer: AsyncSniffer | None = None
         try:
+            effective = []
             for iface in self.ifaces:
-                self._sockets.append(conf.L2listen(iface=iface, filter=self.bpf, promisc=False))
+                sock = conf.L2listen(iface=iface, filter=self.bpf, promisc=False)
+                self._sockets.append(sock)
+                effective.append(_set_rcvbuf(sock, self._rcvbuf))
+            # Effective can fall below requested when net.core.rmem_max caps it and the
+            # process lacks CAP_NET_ADMIN — surfaced so an operator still seeing drops
+            # knows to raise rmem_max rather than assume the buffer took.
+            log.info("capture_rcvbuf", requested=self._rcvbuf, effective=effective)
             sniffer = AsyncSniffer(
                 opened_socket=dict(zip(self._sockets, self.ifaces, strict=True)),
                 prn=on_packet,
@@ -3709,7 +3761,12 @@ def build_session(args: argparse.Namespace) -> Session:
     else:
         # scapy's iface=None means conf.iface (default route only), not all interfaces
         ifaces = [args.iface] if args.iface else [i.name for i in get_working_ifaces()]
-        capture = LiveCapture(ifaces, args.bpf)
+        capture = LiveCapture(
+            ifaces,
+            args.bpf,
+            queue_size=getattr(args, "queue", DEFAULT_QUEUE),
+            rcvbuf=getattr(args, "rcvbuf", DEFAULT_RCVBUF),
+        )
     return Session(
         out_dir, processor, writer, capture, pcap_sink,
         persist=persist, replay=args.read, bpf=args.bpf,
@@ -3741,6 +3798,7 @@ async def stats_loop(session: Session, interval: float = 30.0) -> None:
     while True:
         await asyncio.sleep(interval)
         st = session.capture.stats()
+        frac = drop_fraction(st)
         log.info(
             "stats",
             packets=session.processor.coverage.packets,
@@ -3751,6 +3809,7 @@ async def stats_loop(session: Session, interval: float = 30.0) -> None:
             kernel_delivered=(
                 "unavailable" if st.kernel_delivered is None else st.kernel_delivered
             ),
+            drop_fraction=None if frac is None else round(frac, 4),
         )
 
 
@@ -3793,11 +3852,24 @@ async def consume(session: Session, on_event: Callable[[Event], None]) -> None:
 def finalize(session: Session) -> dict[str, Any]:
     st = session.capture.stats()
     summary = session.processor.summary()
+    frac = drop_fraction(st)
     summary["capture"] = {
         "userspace_dropped": st.userspace_dropped,
         "kernel_dropped": "unavailable" if st.kernel_dropped is None else st.kernel_dropped,
         "kernel_delivered": ("unavailable" if st.kernel_delivered is None else st.kernel_delivered),
+        # 6 dp keeps the persisted value faithful to the threshold decision above, so
+        # `netmon audit` re-deriving the caveat from it never disagrees at the boundary.
+        "drop_fraction": None if frac is None else round(frac, 6),
     }
+    # The count is always recorded above; the warning fires only once loss is large enough
+    # that the audit materially under-reports — a leak the run never saw reads as absent.
+    if frac is not None and frac >= CAPTURE_INCOMPLETE_FRACTION:
+        log.warning(
+            "capture_incomplete",
+            kernel_dropped=st.kernel_dropped,
+            kernel_delivered=st.kernel_delivered,
+            drop_fraction=round(frac, 4),
+        )
     # A non-zero events_dropped means the record could not be fully written (a full
     # disk, a read-only remount, a quota) and is incomplete — surfaced so a truncated
     # log is never mistaken for a quiet one. The precise cause is in the error log.
@@ -3881,6 +3953,21 @@ def _add_capture_flags(p: argparse.ArgumentParser) -> None:
         help="rolled archives kept per output file, oldest deleted (default: 10)",
     )
     p.add_argument("-q", "--quiet", action="store_true", help="no per-event stdout logging")
+    p.add_argument(
+        "--rcvbuf",
+        type=int,
+        default=DEFAULT_RCVBUF,
+        metavar="BYTES",
+        help=f"kernel capture socket receive buffer (default: {DEFAULT_RCVBUF}); raise "
+        "net.core.rmem_max or run as root to exceed the system cap",
+    )
+    p.add_argument(
+        "--queue",
+        type=int,
+        default=DEFAULT_QUEUE,
+        metavar="N",
+        help=f"in-process packet queue depth (default: {DEFAULT_QUEUE})",
+    )
     p.add_argument(
         "--pcap",
         action="store_true",
@@ -4237,6 +4324,17 @@ class RunDirectory:
                         except ValueError:
                             continue
 
+    def summary(self) -> dict[str, Any]:
+        # The run's own summary.json, or {} when absent or unreadable. Like events(), a
+        # read-only view never crashes on the record it inspects: an older run that wrote
+        # no summary, one from before a field existed, a truncated file, and a file whose
+        # top level is not even a JSON object all read as "nothing to say" rather than error.
+        try:
+            data = json.loads((self.path / "summary.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
 
 def _event_time(ev: Event) -> datetime:
     # Sort on the parsed instant, not the raw string: two ISO timestamps with different
@@ -4285,6 +4383,31 @@ def _audit_parser() -> argparse.ArgumentParser:
     return p
 
 
+def _incomplete_caveat(run: RunDirectory) -> str | None:
+    # The recorded kernel-drop share, rendered as an operator-facing line once it crossed
+    # the threshold. None for a complete run, an unavailable source (replay), or a record
+    # from before the field existed — so an honest audit stays quiet.
+    cap = run.summary().get("capture", {})
+    if not isinstance(cap, dict):
+        return None
+    frac = cap.get("drop_fraction")
+    # Reject anything not a real proportion: bool (an int subclass), and — via the range
+    # bound, which every NaN/Infinity comparison fails — non-finite or corrupt values that
+    # would otherwise crash round() or render a nonsensical "250% dropped".
+    if not isinstance(frac, (int, float)) or isinstance(frac, bool) or not 0 <= frac <= 1:
+        return None
+    if frac < CAPTURE_INCOMPLETE_FRACTION:
+        return None
+    dropped, delivered = cap.get("kernel_dropped"), cap.get("kernel_delivered")
+    counts = ""
+    if isinstance(dropped, int) and isinstance(delivered, int):
+        counts = f" ({dropped}/{dropped + delivered})"
+    return (
+        f"⚠ capture incomplete: kernel dropped {round(frac * 100)}% of packets{counts} "
+        "— findings under-report the traffic."
+    )
+
+
 def cmd_audit(argv: list[str]) -> int:
     # The headless diagnosis surface, and the proof of the whole architecture: findings are
     # recomputed from the record, so this works on a run captured BEFORE the rules existed.
@@ -4293,6 +4416,9 @@ def cmd_audit(argv: list[str]) -> int:
     run = RunDirectory.open(args.run_dir, args.output, "audit")
     if run is None:
         return 1
+    # Print first: the verdict below is drawn only from what the capture actually saw, and
+    # a large drop share means "no findings" or a low tally under-states the truth.
+    caveat = _incomplete_caveat(run)
     floor = SEVERITY_RANK[Severity(args.min_severity)]
     ledger = FindingLedger(cap=1000)
     for event in run.events(frozenset(KIND_VALUES)):
@@ -4301,11 +4427,15 @@ def cmd_audit(argv: list[str]) -> int:
             ledger.add(finding)
     rows = ledger.top(1000)
     if not rows:
+        if caveat is not None:
+            print(caveat)
         print(f"no findings at or above {args.min_severity} in {run.path}")
         # Not an assurance: netmon has no notion of "unusual", so this says no known-shape
         # disclosure was recorded — not that nothing leaked.
         print("(this means no known-shape disclosure was recorded, not that nothing leaked)")
         return 0
+    if caveat is not None:
+        print(caveat)
     counts = ledger.by_severity()
     tally = ", ".join(f"{counts[s]} {s}" for s in ("high", "medium", "low") if counts.get(s))
     print(f"{run.path}: {tally}\n")

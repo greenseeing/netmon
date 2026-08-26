@@ -1,10 +1,12 @@
 import asyncio
 from pathlib import Path
+from typing import cast
 
 import pytest
 
 pytest.importorskip("textual")
 
+from rich.text import Text
 from scapy.layers.dns import DNS, DNSQR
 from scapy.layers.inet import IP, TCP, UDP
 from scapy.layers.l2 import Ether
@@ -863,4 +865,44 @@ class TestNetmonAppHostileText:
             for panel in panels:
                 panel.update("[bold]x")
                 assert "[bold]x" in str(panel.render())
+            await app.action_quit()
+
+
+class _DropCapture(FakeCapture):
+    def __init__(self, dropped: int, delivered: int) -> None:
+        super().__init__()
+        self._st = CaptureStats(0, 0, dropped, delivered)
+
+    def stats(self) -> CaptureStats:
+        return self._st
+
+
+class TestHealthPanelDropFraction:
+    def _session(self, tmp_path: Path, dropped: int, delivered: int) -> Session:
+        out_dir = tmp_path / "run"
+        return Session(
+            out_dir=out_dir,
+            processor=PacketProcessor(local_ips=frozenset()),
+            writer=JsonlWriter(out_dir),
+            capture=_DropCapture(dropped, delivered),
+        )
+
+    async def test_reddens_when_capture_incomplete(self, tmp_path: Path) -> None:
+        app = NetmonApp(self._session(tmp_path, 559, 441), DashboardModel())  # 55.9% -> 56%
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._render()
+            health = cast(Text, app.query_one("#health", Static).render())
+            assert "(56%)" in health.plain
+            assert any("red" in str(span.style) for span in health.spans)
+            await app.action_quit()
+
+    async def test_clean_capture_shows_zero_without_red(self, tmp_path: Path) -> None:
+        app = NetmonApp(self._session(tmp_path, 0, 1000), DashboardModel())  # 0% dropped
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app._render()
+            health = cast(Text, app.query_one("#health", Static).render())
+            assert "(0%)" in health.plain
+            assert not any("red" in str(span.style) for span in health.spans)
             await app.action_quit()
