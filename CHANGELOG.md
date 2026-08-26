@@ -6,6 +6,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-08-26
+
 ### Added
 
 - **A dropped capture can no longer read as a clean audit.** netmon records the
@@ -622,7 +624,8 @@ the wire:
   packet can no longer stop monitoring. DNS/LLMNR question parsing was
   additionally hardened to never mistake a resource record for a question.
 
-[Unreleased]: https://github.com/greenseeing/netmon/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/greenseeing/netmon/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/greenseeing/netmon/compare/v0.1.3...v0.2.0
 [0.1.3]: https://github.com/greenseeing/netmon/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/greenseeing/netmon/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/greenseeing/netmon/compare/v0.1.0...v0.1.1
