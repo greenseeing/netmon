@@ -16,6 +16,9 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Dependency refresh: pydantic 2.14.4, scapy 2.8.0 and their transitive pins;
   dev tools ruff 0.17.7, mypy 2.4.1, pytest 9.2.0, pytest-asyncio 1.5.0.
+- cryptography 50.0.2 → 51.0.1. It parses X.509 names more strictly, so a
+  malformed TLS 1.2 server certificate that used to yield SAN names may now
+  yield none; well-formed certificates are unaffected.
 - CI pins its actions to commit SHAs, its `python:3.13-slim` container to a
   digest, and uv to 0.11.20 (the version that writes `uv.lock`).
 
