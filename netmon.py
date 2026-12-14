@@ -3388,6 +3388,10 @@ class PcapSink:
             self.write_failures += 1
             return
         try:
+            if type(pkt) not in conf.l2types:
+                # scapy >= 2.8 no longer raises here: it writes the bytes under the
+                # file's link type, so a Raw frame would land as a bogus Ethernet record.
+                raise ValueError(f"no pcap link type for {type(pkt).__name__}")
             self._writer.write(pkt)
         except OSError as exc:
             # A full disk degrades the evidence file, not the run: on the first OSError
@@ -3400,8 +3404,8 @@ class PcapSink:
             return
         except Exception as exc:
             # A packet scapy cannot serialize (a link type it never registered — Raw
-            # frames from tun/tunnel captures or an exotic -r pcap raise KeyError before
-            # any bytes are written) must not crash the capture loop. Skip it and count
+            # frames from tun/tunnel captures or an exotic -r pcap) must not crash the
+            # capture loop, nor be written as a corrupt record. Skip it and count
             # the drop, keeping the sink open for the well-formed packets around it —
             # the same malformed-packet discipline as PacketProcessor.process.
             self.write_failures += 1

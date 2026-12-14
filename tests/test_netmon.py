@@ -3889,9 +3889,10 @@ class TestPcapEvidenceSink:
 
     def test_unserializable_packet_is_skipped_not_crashed(self, tmp_path: Path) -> None:
         # A packet scapy cannot map to a link type (a Raw frame from a tun/tunnel
-        # capture or an exotic -r pcap) raises KeyError deep in PcapWriter, not OSError.
-        # It must be dropped and counted, never crash the run — and must not blind the
-        # sink to the well-formed packets around it. Mirrors process()'s parse guard.
+        # capture or an exotic -r pcap) is one scapy >= 2.8 would write under the file's
+        # link type as a corrupt record. It must be dropped and counted, never crash the
+        # run — and must not blind the sink to the well-formed packets around it.
+        # Mirrors process()'s parse guard.
         from scapy.packet import Raw
 
         sink = PcapSink(tmp_path / "capture.pcap")
@@ -3902,6 +3903,22 @@ class TestPcapEvidenceSink:
         sink.close()
         assert sink.write_failures == 1  # only the Raw packet dropped
         assert len(rdpcap(str(tmp_path / "capture.pcap"))) == 2  # both good packets kept
+
+    def test_unserializable_first_packet_does_not_set_link_type(self, tmp_path: Path) -> None:
+        # The file header takes its link type from the first packet written; a skipped
+        # Raw frame must leave that to the first well-formed one.
+        from scapy.packet import Raw
+        from scapy.utils import PcapReader
+
+        sink = PcapSink(tmp_path / "capture.pcap")
+        good = make_syn("192.168.1.50", "93.184.216.34", 51000, 443)
+        sink.write(Raw(b"\x00\x01\x02\x03"))
+        sink.write(good)
+        sink.close()
+        assert sink.write_failures == 1
+        with PcapReader(str(tmp_path / "capture.pcap")) as reader:
+            assert reader.linktype == conf.l2types[type(good)]
+            assert len(list(reader)) == 1
 
     def test_create_failure_degrades_not_crashes(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

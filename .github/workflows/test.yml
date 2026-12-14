@@ -16,10 +16,10 @@ on:
 jobs:
   check:
     runs-on: ubuntu-latest
-    container: python:3.13-slim
+    container: python:3.13-slim@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
     steps:
-      - uses: actions/checkout@v7
-      - run: pip install --no-cache-dir uv
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: pip install --no-cache-dir uv==0.11.20
       - run: uv sync --dev --extra tui
       - run: uv run pytest -q
       - run: uv run ruff check .

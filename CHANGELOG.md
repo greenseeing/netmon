@@ -6,6 +6,25 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Security
+
+- cryptography 49.0.0 → 50.0.2 (CVE-2026-69247 / GHSA-g6cj-pr64-35w5). The
+  flaw is in PKCS#7 decryption, which netmon never calls; the dependency floor is
+  now `cryptography>=50` so no install can resolve the vulnerable range.
+
+### Changed
+
+- Dependency refresh: pydantic 2.14.4, scapy 2.8.0 and their transitive pins;
+  dev tools ruff 0.17.7, mypy 2.4.1, pytest 9.2.0, pytest-asyncio 1.5.0.
+- CI pins its actions to commit SHAs, its `python:3.13-slim` container to a
+  digest, and uv to 0.11.20 (the version that writes `uv.lock`).
+
+### Fixed
+
+- `--pcap` no longer writes a frame with no pcap link type (a Raw frame from a
+  tunnel capture or an exotic `-r` pcap) as a corrupt record. scapy 2.8 stopped
+  rejecting such frames; netmon now skips and counts them itself, as before.
+
 ## [0.2.0] - 2026-08-26
 
 ### Added
